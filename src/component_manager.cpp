@@ -1,7 +1,11 @@
 #include "xpcom/component_manager.hpp"
 
+#include <algorithm>
+#include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -77,6 +81,13 @@ class ComponentManagerImpl final
     }
     XPCOM_ENSURE_ARG_POINTER(factory);
 
+    // Declared before the lock: anything displaced below is released only after the lock is
+    // dropped, because component destructors may call back into this manager.
+    Registration reg;
+    reg.cid = cid;
+    reg.factory = factory;
+    reg.contract_id = contract_id.ToString();
+
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_) {
       return Result::ErrShutdown;
@@ -85,26 +96,48 @@ class ComponentManagerImpl final
     FactoryEntry entry;
     entry.cid = cid;
     entry.class_name = class_name.ToString();
-    entry.contract_id = contract_id.ToString();
+    entry.contract_id = reg.contract_id;
     entry.factory = factory;
 
     // If re-registering an existing CID, clean up any stale contract mapping first.
     auto existing = cid_map_.find(cid);
     if (existing != cid_map_.end()) {
       if (!existing->second.contract_id.empty()) {
-        contract_map_.erase(existing->second.contract_id);
+        auto cit = contract_map_.find(existing->second.contract_id);
+        if (cit != contract_map_.end()) {
+          reg.erased_contract_owner = cit->second;
+          contract_map_.erase(cit);
+        }
       }
-      service_cache_.erase(cid);
+      reg.previous_service = TakeServiceLocked(cid);
+      reg.previous = std::move(existing->second);
+      existing->second = std::move(entry);
+    } else {
+      cid_map_.emplace(cid, std::move(entry));
     }
 
-    cid_map_[cid] = std::move(entry);
-    if (!contract_id.Empty()) {
-      contract_map_[contract_id.ToString()] = cid;
+    if (!reg.contract_id.empty()) {
+      auto cit = contract_map_.find(reg.contract_id);
+      if (cit != contract_map_.end()) {
+        reg.replaced_contract_owner = cit->second;
+        cit->second = cid;
+      } else {
+        contract_map_.emplace(reg.contract_id, cid);
+      }
+    }
+
+    // Registrations made while this thread is loading a module are undone if the load fails.
+    if (ModuleRegistrationScope* scope = CurrentScopeLocked()) {
+      scope->registrations.push_back(std::move(reg));
     }
     return Result::Ok;
   }
 
   XPCOM_METHOD_IMPL(Result) UnregisterFactory(const CID& cid, IFactory* factory) override {
+    // Declared before the lock so both are released after it (see RegisterFactory).
+    FactoryEntry removed;
+    ComPtr<ISupports> removed_service;
+
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = cid_map_.find(cid);
     if (it == cid_map_.end()) {
@@ -119,7 +152,8 @@ class ComponentManagerImpl final
         contract_map_.erase(cit);
       }
     }
-    service_cache_.erase(cid);
+    removed_service = TakeServiceLocked(cid);
+    removed = std::move(it->second);
     cid_map_.erase(it);
     return Result::Ok;
   }
@@ -315,45 +349,32 @@ class ComponentManagerImpl final
       return Result::ErrAbiMismatch;
     }
 
-    for (size_t i = 0; i < desc->entry_count; ++i) {
-      const ModuleClassEntry& entry = desc->entries[i];
-      if (entry.cid.IsNull() || entry.create_fn == nullptr) {
-        continue;
-      }
-      ComPtr<IFactory> factory = MakeComAs<IFactory, CCreateFnFactory>(entry.create_fn);
-      const Result hr = RegisterFactory(
-          entry.cid,
-          entry.class_name != nullptr ? StringView(entry.class_name) : StringView(),
-          entry.contract_id != nullptr ? StringView(entry.contract_id) : StringView(),
-          factory.Get());
-      if (Failed(hr)) {
-        CloseLibraryHandle(lib);
-        return hr;
-      }
-    }
-
-    if (desc->on_load != nullptr) {
-      const Result hr = desc->on_load(static_cast<IComponentRegistrar*>(this));
-      if (Failed(hr)) {
-        CloseLibraryHandle(lib);
-        return hr;
-      }
+    // On failure this has already undone every registration, so nothing refers to the library.
+    const Result hr = RegisterModule(*desc);
+    if (Failed(hr)) {
+      CloseLibraryHandle(lib);
+      return hr;
     }
 
     lib.on_unload = desc->on_unload;
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (shutdown_) {
-      CloseLibraryHandle(lib);
-      return Result::ErrShutdown;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!shutdown_) {
+        loaded_libraries_.push_back(std::move(lib));
+        return Result::Ok;
+      }
     }
-    loaded_libraries_.push_back(std::move(lib));
-    return Result::Ok;
+
+    // Shut down while loading. Close outside the lock: on_unload may call into this manager.
+    CloseLibraryHandle(lib);
+    return Result::ErrShutdown;
   }
 
   XPCOM_METHOD_IMPL(Result) Shutdown() override {
     std::unordered_map<CID, ComPtr<ISupports>> services_to_release;
     std::unordered_map<CID, FactoryEntry> factories_to_release;
+    std::vector<Registration> registrations_to_release;
     std::vector<LoadedLibrary> libs_to_unload;
 
     {
@@ -365,12 +386,19 @@ class ComponentManagerImpl final
       services_to_release.swap(service_cache_);
       factories_to_release.swap(cid_map_);
       contract_map_.clear();
+      // Loads still in progress may hold displaced objects from the libraries unloaded below.
+      for (ModuleRegistrationScope* scope : active_scopes_) {
+        std::move(scope->registrations.begin(), scope->registrations.end(),
+                  std::back_inserter(registrations_to_release));
+        scope->registrations.clear();
+      }
       libs_to_unload.swap(loaded_libraries_);
     }
 
     // Release all services and factories BEFORE unloading dynamic libraries!
     services_to_release.clear();
     factories_to_release.clear();
+    registrations_to_release.clear();
 
     // Unload plugins in reverse order of loading.
     for (auto it = libs_to_unload.rbegin(); it != libs_to_unload.rend(); ++it) {
@@ -388,12 +416,134 @@ class ComponentManagerImpl final
     ComPtr<IFactory> factory;
   };
 
+  // One successful RegisterFactory call, with whatever it displaced.
+  struct Registration {
+    CID cid;
+    ComPtr<IFactory> factory;
+    std::string contract_id;
+    std::optional<FactoryEntry> previous;
+    ComPtr<ISupports> previous_service;
+    std::optional<CID> erased_contract_owner;    // Owner of `previous->contract_id`.
+    std::optional<CID> replaced_contract_owner;  // Owner of `contract_id`.
+  };
+
+  // Records the registrations made by the current thread while it loads a module, and undoes
+  // them on destruction unless committed.
+  struct ModuleRegistrationScope {
+    explicit ModuleRegistrationScope(ComponentManagerImpl& owner)
+        : manager(owner), thread_id(std::this_thread::get_id()) {
+      std::lock_guard<std::mutex> lock(manager.mutex_);
+      manager.active_scopes_.push_back(this);
+    }
+
+    ~ModuleRegistrationScope() {
+      // `released` and `registrations` are both destroyed after the lock is dropped.
+      std::vector<ComPtr<ISupports>> released;
+      std::lock_guard<std::mutex> lock(manager.mutex_);
+      auto& scopes = manager.active_scopes_;
+      scopes.erase(std::remove(scopes.begin(), scopes.end(), this), scopes.end());
+      if (!committed) {
+        for (auto it = registrations.rbegin(); it != registrations.rend(); ++it) {
+          manager.UndoRegistrationLocked(*it, released);
+        }
+      }
+    }
+
+    ModuleRegistrationScope(const ModuleRegistrationScope&) = delete;
+    ModuleRegistrationScope& operator=(const ModuleRegistrationScope&) = delete;
+
+    ComponentManagerImpl& manager;
+    std::thread::id thread_id;
+    std::vector<Registration> registrations;
+    bool committed = false;
+  };
+
+  // Registers a module's classes and runs its load hook; all or nothing.
+  Result RegisterModule(const ModuleDescriptor& desc) {
+    ModuleRegistrationScope scope(*this);
+
+    for (size_t i = 0; i < desc.entry_count; ++i) {
+      const ModuleClassEntry& entry = desc.entries[i];
+      if (entry.cid.IsNull() || entry.create_fn == nullptr) {
+        continue;
+      }
+      ComPtr<IFactory> factory = MakeComAs<IFactory, CCreateFnFactory>(entry.create_fn);
+      XPCOM_TRY(RegisterFactory(
+          entry.cid,
+          entry.class_name != nullptr ? StringView(entry.class_name) : StringView(),
+          entry.contract_id != nullptr ? StringView(entry.contract_id) : StringView(),
+          factory.Get()));
+    }
+
+    if (desc.on_load != nullptr) {
+      XPCOM_TRY(desc.on_load(static_cast<IComponentRegistrar*>(this)));
+    }
+
+    scope.committed = true;
+    return Result::Ok;
+  }
+
+  // Innermost module load running on this thread, if any.
+  ModuleRegistrationScope* CurrentScopeLocked() const {
+    const std::thread::id self = std::this_thread::get_id();
+    for (auto it = active_scopes_.rbegin(); it != active_scopes_.rend(); ++it) {
+      if ((*it)->thread_id == self) {
+        return *it;
+      }
+    }
+    return nullptr;
+  }
+
+  // Removes a cached service and hands it to the caller to release outside the lock.
+  ComPtr<ISupports> TakeServiceLocked(const CID& cid) {
+    ComPtr<ISupports> service;
+    auto it = service_cache_.find(cid);
+    if (it != service_cache_.end()) {
+      service = std::move(it->second);
+      service_cache_.erase(it);
+    }
+    return service;
+  }
+
+  void UndoRegistrationLocked(Registration& reg, std::vector<ComPtr<ISupports>>& released) {
+    auto it = cid_map_.find(reg.cid);
+    if (it == cid_map_.end() || it->second.factory != reg.factory) {
+      return;  // Since unregistered or replaced by someone else.
+    }
+
+    if (!reg.contract_id.empty()) {
+      auto cit = contract_map_.find(reg.contract_id);
+      if (cit != contract_map_.end() && cit->second == reg.cid) {
+        if (reg.replaced_contract_owner) {
+          cit->second = *reg.replaced_contract_owner;
+        } else {
+          contract_map_.erase(cit);
+        }
+      }
+    }
+
+    // `reg.factory` still holds the factory, so replacing the entry destroys nothing here.
+    released.push_back(TakeServiceLocked(reg.cid));
+    if (!reg.previous) {
+      cid_map_.erase(it);
+      return;
+    }
+    if (reg.erased_contract_owner) {
+      contract_map_.emplace(reg.previous->contract_id, *reg.erased_contract_owner);
+    }
+    it->second = std::move(*reg.previous);
+    if (reg.previous_service) {
+      service_cache_.emplace(reg.cid, std::move(reg.previous_service));
+    }
+  }
+
   mutable std::mutex mutex_;
   bool shutdown_ = false;
   std::unordered_map<CID, FactoryEntry> cid_map_;
   std::unordered_map<std::string, CID> contract_map_;
   std::unordered_map<CID, ComPtr<ISupports>> service_cache_;
   std::vector<LoadedLibrary> loaded_libraries_;
+  std::vector<ModuleRegistrationScope*> active_scopes_;
 };
 
 std::mutex& GlobalManagerMutex() {

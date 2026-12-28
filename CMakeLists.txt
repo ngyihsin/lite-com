@@ -163,6 +163,12 @@ if(XPCOM_BUILD_TESTS)
   )
   target_link_libraries(xpcom_test_plugin PRIVATE xpcom::xpcom xpcom_test_idl)
 
+  # Plugin whose load hook fails (or shuts the manager down) to test load rollback.
+  add_library(xpcom_test_plugin_bad_load MODULE
+    tests/test_plugin_bad_load.cpp
+  )
+  target_link_libraries(xpcom_test_plugin_bad_load PRIVATE xpcom::xpcom)
+
   function(xpcom_add_test name src)
     add_executable(${name} ${src})
     target_link_libraries(${name} PRIVATE xpcom::xpcom ${ARGN})
@@ -172,6 +178,8 @@ if(XPCOM_BUILD_TESTS)
       target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME ${name} COMMAND ${name})
+    # Several tests guard against deadlocks, so fail quickly instead of hanging.
+    set_tests_properties(${name} PROPERTIES TIMEOUT 30)
   endfunction()
 
   xpcom_add_test(test_core tests/test_core.cpp)
@@ -179,8 +187,9 @@ if(XPCOM_BUILD_TESTS)
   xpcom_add_test(test_components tests/test_components.cpp xpcom_test_idl)
   target_compile_definitions(test_components PRIVATE
     XPCOM_TEST_PLUGIN_PATH="$<TARGET_FILE:xpcom_test_plugin>"
+    XPCOM_TEST_BAD_LOAD_PLUGIN_PATH="$<TARGET_FILE:xpcom_test_plugin_bad_load>"
   )
-  add_dependencies(test_components xpcom_test_plugin)
+  add_dependencies(test_components xpcom_test_plugin xpcom_test_plugin_bad_load)
   xpcom_add_test(test_thread tests/test_thread.cpp)
   xpcom_add_test(test_idl tests/test_idl.cpp xpcom_test_idl)
 endif()

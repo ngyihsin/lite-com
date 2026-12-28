@@ -1,5 +1,7 @@
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -112,6 +114,59 @@ TEST_CASE(PumpableEventLoop) {
   producer.join();
 
   EXPECT_EQ(sum.load(), 42);
+}
+
+namespace {
+
+// Dispatches to a thread when destroyed, like a component posting its own cleanup.
+struct DispatchOnDestroy {
+  xpcom::ComPtr<xpcom::IThread> target;
+  xpcom::Result* result;
+
+  DispatchOnDestroy(xpcom::ComPtr<xpcom::IThread> t, xpcom::Result* r)
+      : target(std::move(t)), result(r) {}
+  DispatchOnDestroy(DispatchOnDestroy&&) = default;
+  ~DispatchOnDestroy() {
+    if (target) {
+      *result = xpcom::Dispatch(target, []() {});
+    }
+  }
+};
+
+}  // namespace
+
+TEST_CASE(DroppedDelayedTaskMayDispatch) {
+  auto thread = xpcom::CreateThread("drop-worker");
+  ASSERT_TRUE(thread != nullptr);
+
+  xpcom::Result from_destructor = xpcom::Result::Ok;
+  EXPECT_EQ(xpcom::DispatchDelayed(thread, 3600000,
+                                   [guard = DispatchOnDestroy(thread, &from_destructor)]() {}),
+            xpcom::Result::Ok);
+
+  EXPECT_EQ(thread->Shutdown(), xpcom::Result::Ok);
+  EXPECT_EQ(from_destructor, xpcom::Result::ErrShutdown);
+}
+
+TEST_CASE(LastReferenceReleasedOnWorker) {
+  std::promise<void> released;
+  auto drained = std::make_shared<std::promise<void>>();
+  auto drained_future = drained->get_future();
+  {
+    auto thread = xpcom::CreateThread("self-release-worker");
+    ASSERT_TRUE(thread != nullptr);
+    xpcom::IThread* raw = thread.Get();
+
+    // The task owns the only remaining reference once `released` is set.
+    EXPECT_EQ(xpcom::Dispatch(raw, [self = thread, gate = released.get_future().share()]() {
+      gate.wait();
+    }),
+              xpcom::Result::Ok);
+    // Work queued behind it must still run after the thread object is gone.
+    EXPECT_EQ(xpcom::Dispatch(raw, [drained]() { drained->set_value(); }), xpcom::Result::Ok);
+  }
+  released.set_value();
+  EXPECT_TRUE(drained_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
 }
 
 int main() { return xpcom_test::RunAll("test_thread"); }

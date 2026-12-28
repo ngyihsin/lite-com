@@ -31,6 +31,8 @@ struct IEventTarget : public ISupports {
 };
 
 // Dedicated background worker thread backed by a FIFO + timer event queue.
+// Releasing the last reference shuts the thread down and joins it. If that happens on the
+// worker itself, already-queued immediate tasks still run and the thread then exits unjoined.
 struct IThread : public IEventTarget {
   XPCOM_DECLARE_INTERFACE(IThread, IEventTarget, "5801d1cb-4018-4b6d-820b-3a2c4b41e7f2")
 
