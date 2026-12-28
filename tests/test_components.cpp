@@ -1,0 +1,161 @@
+#include <atomic>
+#include <string>
+
+#include "test_harness.hpp"
+#include "test_idl.hpp"
+#include "xpcom/xpcom.hpp"
+
+namespace {
+
+struct ICounter : public xpcom::ISupports {
+  XPCOM_DECLARE_INTERFACE(ICounter, xpcom::ISupports, "66666666-6666-4666-8666-666666666666")
+  XPCOM_METHOD(int32_t) Next() = 0;
+};
+
+class CounterImpl final : public xpcom::Implements<CounterImpl, ICounter> {
+ public:
+  XPCOM_METHOD_IMPL(int32_t) Next() override {
+    return ++value_;
+  }
+
+ private:
+  std::atomic<int32_t> value_{0};
+};
+
+// Re-entrant service B that looks up service A from inside its own factory.
+struct IDependentService : public xpcom::ISupports {
+  XPCOM_DECLARE_INTERFACE(IDependentService, xpcom::ISupports,
+                          "77777777-7777-4777-8777-777777777777")
+  XPCOM_METHOD(int32_t) NextFromDependency() = 0;
+};
+
+class DependentServiceImpl final
+    : public xpcom::Implements<DependentServiceImpl, IDependentService> {
+ public:
+  explicit DependentServiceImpl(xpcom::ComPtr<ICounter> dep) : dep_(std::move(dep)) {}
+
+  XPCOM_METHOD_IMPL(int32_t) NextFromDependency() override { return dep_->Next(); }
+
+ private:
+  xpcom::ComPtr<ICounter> dep_;
+};
+
+constexpr auto kCounterCid = xpcom::Uuid::Parse("10101010-2020-4030-8040-505050505050");
+constexpr auto kDepCid = xpcom::Uuid::Parse("20202020-3030-4040-8050-606060606060");
+
+}  // namespace
+
+TEST_CASE(CreateInstanceAndGetServiceSingleton) {
+  auto cm = xpcom::CreateComponentManager();
+  ASSERT_TRUE(cm != nullptr);
+
+  EXPECT_EQ(xpcom::RegisterClass<CounterImpl>(cm.Get(), kCounterCid, "CounterImpl",
+                                              "@test/counter;1"),
+            xpcom::Result::Ok);
+
+  auto reg = cm.As<xpcom::IComponentRegistrar>();
+  ASSERT_TRUE(reg != nullptr);
+  EXPECT_TRUE(reg->IsCidRegistered(kCounterCid));
+  EXPECT_TRUE(reg->IsContractIdRegistered("@test/counter;1"));
+
+  // CreateInstance creates fresh independent instances.
+  auto c1 = xpcom::CreateInstance<ICounter>(cm.Get(), kCounterCid);
+  auto c2 = xpcom::CreateInstance<ICounter>(cm.Get(), "@test/counter;1");
+  ASSERT_TRUE(c1 != nullptr && c2 != nullptr);
+  EXPECT_FALSE(xpcom::SameObject(c1, c2));
+  EXPECT_EQ(c1->Next(), 1);
+  EXPECT_EQ(c2->Next(), 1);
+
+  // GetService returns the same cached singleton whether queried by CID or ContractID.
+  auto s1 = xpcom::GetService<ICounter>(cm.Get(), kCounterCid);
+  auto s2 = xpcom::GetService<ICounter>(cm.Get(), "@test/counter;1");
+  ASSERT_TRUE(s1 != nullptr && s2 != nullptr);
+  EXPECT_TRUE(xpcom::SameObject(s1, s2));
+  EXPECT_EQ(s1->Next(), 1);
+  EXPECT_EQ(s2->Next(), 2);
+
+  // Unknown CID/ContractID returns ErrFactoryNotRegistered.
+  xpcom::Result hr = xpcom::Result::Ok;
+  auto missing = xpcom::CreateInstance<ICounter>(cm.Get(), "@test/missing;1", &hr);
+  EXPECT_EQ(hr, xpcom::Result::ErrFactoryNotRegistered);
+  EXPECT_TRUE(missing == nullptr);
+
+  EXPECT_EQ(cm->Shutdown(), xpcom::Result::Ok);
+}
+
+TEST_CASE(ReentrantGetServiceDoesNotDeadlock) {
+  auto cm = xpcom::CreateComponentManager();
+  ASSERT_TRUE(cm != nullptr);
+
+  EXPECT_EQ(xpcom::RegisterClass<CounterImpl>(cm.Get(), kCounterCid, "CounterImpl",
+                                              "@test/counter;1"),
+            xpcom::Result::Ok);
+
+  auto reg = cm.As<xpcom::IComponentRegistrar>();
+  auto dep_factory = xpcom::MakeFactory([cm_raw = cm.Get()](const xpcom::IID& iid,
+                                                            void** out) -> xpcom::Result {
+    auto counter = xpcom::GetService<ICounter>(cm_raw, "@test/counter;1");
+    if (!counter) return xpcom::Result::ErrFailure;
+    auto svc = xpcom::MakeCom<DependentServiceImpl>(std::move(counter));
+    return svc->QueryInterface(iid, out);
+  });
+
+  EXPECT_EQ(reg->RegisterFactory(kDepCid, "DepSvc", "@test/dep;1", dep_factory.Get()),
+            xpcom::Result::Ok);
+
+  auto dep = xpcom::GetService<IDependentService>(cm.Get(), "@test/dep;1");
+  ASSERT_TRUE(dep != nullptr);
+  EXPECT_EQ(dep->NextFromDependency(), 1);
+  EXPECT_EQ(dep->NextFromDependency(), 2);
+
+  EXPECT_EQ(cm->Shutdown(), xpcom::Result::Ok);
+}
+
+TEST_CASE(DynamicPluginModuleLoading) {
+  auto cm = xpcom::CreateComponentManager();
+  ASSERT_TRUE(cm != nullptr);
+
+  // Loading nonexistent library fails cleanly.
+  EXPECT_EQ(cm->LoadModule("/nonexistent/lib_missing_plugin.so"),
+            xpcom::Result::ErrModuleLoadFailed);
+
+  // Load real compiled shared library plugin.
+  EXPECT_EQ(cm->LoadModule(XPCOM_TEST_PLUGIN_PATH), xpcom::Result::Ok);
+  // Idempotent reload succeeds cleanly.
+  EXPECT_EQ(cm->LoadModule(XPCOM_TEST_PLUGIN_PATH), xpcom::Result::Ok);
+
+  {
+    auto echo = xpcom::CreateInstance<testidl::IEcho>(cm.Get(), "@xpcom-test/echo;1");
+    ASSERT_TRUE(echo != nullptr);
+
+    EXPECT_EQ(echo->SetTag("cross-so"), xpcom::Result::Ok);
+
+    xpcom::ComPtr<xpcom::IBuffer> buf;
+    EXPECT_EQ(echo->Echo("hello", buf.Put()), xpcom::Result::Ok);
+    ASSERT_TRUE(buf != nullptr);
+    EXPECT_EQ(buf->AsStdStringView(), "[cross-so] hello");
+
+    // Query derived IDL interface across the shared library boundary.
+    auto adv = echo.As<testidl::IAdvancedEcho>();
+    ASSERT_TRUE(adv != nullptr);
+    EXPECT_TRUE(xpcom::SameObject(echo, adv));
+
+    xpcom::ComPtr<xpcom::IBuffer> rep;
+    EXPECT_EQ(adv->EchoRepeated("ok", 3, rep.Put()), xpcom::Result::Ok);
+    ASSERT_TRUE(rep != nullptr);
+    EXPECT_EQ(rep->AsStdStringView(), "ok-ok-ok");
+
+    // WeakPtr works across the shared library boundary too.
+    auto weak = xpcom::MakeWeak<testidl::IEcho>(echo);
+    auto locked = weak.Lock();
+    ASSERT_TRUE(locked != nullptr);
+    int32_t v = 5;
+    EXPECT_EQ(locked->Bump(&v), xpcom::Result::Ok);
+    EXPECT_EQ(v, 15);
+  }
+
+  // All plugin objects released before Shutdown unloads the shared library.
+  EXPECT_EQ(cm->Shutdown(), xpcom::Result::Ok);
+}
+
+int main() { return xpcom_test::RunAll("test_components"); }

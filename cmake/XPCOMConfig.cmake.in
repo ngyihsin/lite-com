@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/XPCOMTargets.cmake")
+
+set(XPCOM_IDL_GENERATOR "@PACKAGE_XPCOM_INSTALL_TOOLSDIR@/xpidl_gen.py")
+include("${CMAKE_CURRENT_LIST_DIR}/XPCOMIdl.cmake")
+
+check_required_components(XPCOM)

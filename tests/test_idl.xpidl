@@ -1,0 +1,19 @@
+// Test IDL exercising modules, inheritance, consts, attributes, and in/out/inout params.
+module testidl;
+
+/// Base echo interface.
+[uuid("10000000-2000-4000-8000-000000000001")]
+interface IEcho : ISupports {
+  const uint32 MAGIC_VERSION = 42;
+  readonly attribute uint32 EchoCount;
+  attribute StringView Tag;
+
+  Result Echo(in StringView input, out IBuffer* output);
+  Result Bump(inout int32 value);
+};
+
+/// Derived interface verifying BaseInterface chain QueryInterface.
+[uuid("10000000-2000-4000-8000-000000000002")]
+interface IAdvancedEcho : IEcho {
+  Result EchoRepeated(in StringView input, in uint32 times, out IBuffer* output);
+};
