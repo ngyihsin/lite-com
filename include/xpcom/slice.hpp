@@ -22,8 +22,8 @@ struct StringView {
   constexpr StringView() noexcept = default;
   constexpr StringView(const char* ptr, size_t len) noexcept : data(ptr), length(len) {}
 
-  StringView(const char* cstr) noexcept
-      : data(cstr), length(cstr != nullptr ? std::strlen(cstr) : 0) {}
+  constexpr StringView(const char* cstr) noexcept
+      : data(cstr), length(cstr != nullptr ? std::char_traits<char>::length(cstr) : 0) {}
 
   constexpr StringView(std::string_view sv) noexcept
       : data(sv.data()), length(sv.size()) {}

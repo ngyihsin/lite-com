@@ -1,0 +1,14 @@
+// Imports an interface from another directory and uses the event-loop types.
+module testidl;
+
+import "../test_idl.xpidl";
+
+[uuid("10000000-2000-4000-8000-000000000003")]
+interface IScheduledEcho : IEcho {
+  const StringView DEFAULT_TAG = "scheduled";
+
+  Result Schedule(in IEventTarget* target, in IRunnable* task);
+  Result GetThread(out IThread* thread);
+  Result GetLoop(out IEventLoop* loop);
+  Result CopyFrom(in IEcho* other);
+};

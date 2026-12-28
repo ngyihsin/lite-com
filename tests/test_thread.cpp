@@ -238,4 +238,35 @@ TEST_CASE(HugeDelaysDoNotFireEarly) {
   EXPECT_EQ(fired.load(), 0);
 }
 
+namespace {
+
+std::atomic<int> g_function_calls{0};
+void CountCall() { g_function_calls.fetch_add(1); }
+
+}  // namespace
+
+TEST_CASE(DispatchAcceptsNamedCallables) {
+  auto thread = xpcom::CreateThread("named-callable-worker");
+  ASSERT_TRUE(thread != nullptr);
+
+  std::atomic<int> calls{0};
+  auto named = [&calls]() { calls.fetch_add(1); };
+  const auto const_named = named;
+  EXPECT_EQ(xpcom::Dispatch(thread, named), xpcom::Result::Ok);
+  EXPECT_EQ(xpcom::Dispatch(thread, named), xpcom::Result::Ok);  // Copied, so still usable.
+  EXPECT_EQ(xpcom::Dispatch(thread, const_named), xpcom::Result::Ok);
+  EXPECT_EQ(xpcom::Dispatch(thread, CountCall), xpcom::Result::Ok);
+  EXPECT_EQ(xpcom::DispatchDelayed(thread, 0, named), xpcom::Result::Ok);
+
+  // Move-only callables must keep working.
+  auto owned = std::make_unique<int>(10);
+  auto move_only = [&calls, owned = std::move(owned)]() { calls.fetch_add(*owned); };
+  EXPECT_EQ(xpcom::Dispatch(thread, std::move(move_only)), xpcom::Result::Ok);
+
+  EXPECT_EQ(xpcom::DispatchSync(thread, named), xpcom::Result::Ok);
+  EXPECT_EQ(calls.load(), 15);
+  EXPECT_EQ(g_function_calls.load(), 1);
+  EXPECT_EQ(thread->Shutdown(), xpcom::Result::Ok);
+}
+
 int main() { return xpcom_test::RunAll("test_thread"); }

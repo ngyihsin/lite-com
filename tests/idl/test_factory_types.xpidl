@@ -1,0 +1,9 @@
+// Uses the factory and component manager types.
+module testidl;
+
+[uuid("10000000-2000-4000-8000-000000000004")]
+interface IFactoryHolder : ISupports {
+  attribute IFactory* Factory;
+  Result Install(in xpcom::IComponentRegistrar* registrar);
+  Result GetManager(out xpcom::IComponentManager* manager);
+};

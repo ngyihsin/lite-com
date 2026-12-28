@@ -155,6 +155,9 @@ if(XPCOM_BUILD_TESTS)
   xpcom_generate_idl(
     TARGET xpcom_test_idl
     IDLS tests/test_idl.xpidl
+         tests/idl/test_import.xpidl
+         tests/idl/test_factory_types.xpidl
+         tests/idl/test_weak_types.xpidl
   )
 
   # Build a test plugin module specifically for dynamic plugin loader tests.
@@ -192,4 +195,9 @@ if(XPCOM_BUILD_TESTS)
   add_dependencies(test_components xpcom_test_plugin xpcom_test_plugin_bad_load)
   xpcom_add_test(test_thread tests/test_thread.cpp)
   xpcom_add_test(test_idl tests/test_idl.cpp xpcom_test_idl)
+  target_sources(test_idl PRIVATE
+    tests/test_idl_import.cpp
+    tests/test_idl_factory_types.cpp
+    tests/test_idl_weak_types.cpp
+  )
 endif()

@@ -68,6 +68,8 @@ interface IGreeter : ISupports {
 };
 ```
 
+To use interfaces from another file, add `import "other.xpidl";`. It becomes an include of the generated `other.hpp`, so pass both files to `xpcom_generate_idl()`.
+
 ```cmake
 xpcom_generate_idl(
   TARGET my_idl
