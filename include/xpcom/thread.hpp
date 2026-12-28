@@ -26,6 +26,7 @@ struct IEventTarget : public ISupports {
   XPCOM_DECLARE_INTERFACE(IEventTarget, ISupports, "a0605c0b-17f5-4681-b8cd-a1cd75d42559")
 
   XPCOM_METHOD(Result) Dispatch(IRunnable* task) = 0;
+  // Delays longer than 100 years are treated as 100 years.
   XPCOM_METHOD(Result) DispatchDelayed(IRunnable* task, uint64_t delay_ms) = 0;
   XPCOM_METHOD(bool) IsOnCurrentThread() const = 0;
 };
@@ -37,6 +38,7 @@ struct IThread : public IEventTarget {
   XPCOM_DECLARE_INTERFACE(IThread, IEventTarget, "5801d1cb-4018-4b6d-820b-3a2c4b41e7f2")
 
   // Drains already-queued immediate tasks, stops the worker loop, and joins the thread.
+  // Concurrent callers all block until the worker has exited.
   XPCOM_METHOD(Result) Shutdown() = 0;
   XPCOM_METHOD(bool) IsRunning() const = 0;
 };

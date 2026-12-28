@@ -19,6 +19,18 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Longest supported delay. Keeps deadlines representable by Clock, and by the system clock
+// that some standard libraries convert to when waiting.
+constexpr std::chrono::milliseconds kMaxDelay = std::chrono::hours(24 * 365 * 100);
+
+// Process-unique, never reused ID of the calling thread (never 0). Unlike std::thread::id, it
+// cannot match a thread that has already exited.
+uint64_t CurrentThreadToken() noexcept {
+  static std::atomic<uint64_t> next{1};
+  thread_local const uint64_t token = next.fetch_add(1, std::memory_order_relaxed);
+  return token;
+}
+
 class TaskQueue {
  public:
   Result Push(IRunnable* task) {
@@ -39,7 +51,11 @@ class TaskQueue {
     if (delay_ms == 0) {
       return Push(task);
     }
-    const Clock::time_point due = Clock::now() + std::chrono::milliseconds(delay_ms);
+    const std::chrono::milliseconds delay =
+        delay_ms < static_cast<uint64_t>(kMaxDelay.count())
+            ? std::chrono::milliseconds(static_cast<int64_t>(delay_ms))
+            : kMaxDelay;
+    const Clock::time_point due = Clock::now() + delay;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) {
@@ -137,8 +153,6 @@ class WorkerThreadImpl final : public Implements<WorkerThreadImpl, IThread> {
   explicit WorkerThreadImpl(std::string name)
       : name_(std::move(name)), state_(std::make_shared<State>()) {
     worker_ = std::thread([state = state_]() { ThreadMain(*state); });
-    state_->worker_id = worker_.get_id();
-    state_->id_ready.store(true, std::memory_order_release);
   }
 
   ~WorkerThreadImpl() override {
@@ -161,25 +175,19 @@ class WorkerThreadImpl final : public Implements<WorkerThreadImpl, IThread> {
   }
 
   XPCOM_METHOD_IMPL(bool) IsOnCurrentThread() const override {
-    return std::this_thread::get_id() == state_->worker_id;
+    return state_->worker_token.load(std::memory_order_acquire) == CurrentThreadToken();
   }
 
   XPCOM_METHOD_IMPL(Result) Shutdown() override {
     if (IsOnCurrentThread()) {
       return Result::ErrInvalidArg;
     }
-    std::thread to_join;
-    {
-      std::lock_guard<std::mutex> lock(join_mutex_);
-      state_->queue.Stop();
-      if (worker_.joinable()) {
-        to_join = std::move(worker_);
-      }
+    state_->queue.Stop();
+    // Join under the lock so concurrent callers also return only once the worker has exited.
+    std::lock_guard<std::mutex> lock(join_mutex_);
+    if (worker_.joinable()) {
+      worker_.join();
     }
-    if (to_join.joinable()) {
-      to_join.join();
-    }
-    state_->running.store(false, std::memory_order_release);
     return Result::Ok;
   }
 
@@ -191,15 +199,12 @@ class WorkerThreadImpl final : public Implements<WorkerThreadImpl, IThread> {
   // Shared with the worker so it can outlive the COM object (see the destructor).
   struct State {
     TaskQueue queue;
-    std::thread::id worker_id;
+    std::atomic<uint64_t> worker_token{0};  // 0 until the worker starts.
     std::atomic<bool> running{true};
-    std::atomic<bool> id_ready{false};
   };
 
   static void ThreadMain(State& state) {
-    while (!state.id_ready.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
+    state.worker_token.store(CurrentThreadToken(), std::memory_order_release);
     ComPtr<IRunnable> task;
     while (state.queue.PopNext(true, task)) {
       if (task) {
@@ -218,7 +223,7 @@ class WorkerThreadImpl final : public Implements<WorkerThreadImpl, IThread> {
 
 class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
  public:
-  EventLoopImpl() : owner_thread_id_(std::this_thread::get_id()) {}
+  EventLoopImpl() : owner_token_(CurrentThreadToken()) {}
 
   XPCOM_METHOD_IMPL(Result) Dispatch(IRunnable* task) override {
     return queue_.Push(task);
@@ -229,7 +234,7 @@ class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
   }
 
   XPCOM_METHOD_IMPL(bool) IsOnCurrentThread() const override {
-    return std::this_thread::get_id() == owner_thread_id_;
+    return CurrentThreadToken() == owner_token_;
   }
 
   XPCOM_METHOD_IMPL(Result) ProcessNextEvent(bool may_wait, bool* processed) override {
@@ -265,7 +270,7 @@ class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
   }
 
  private:
-  std::thread::id owner_thread_id_;
+  const uint64_t owner_token_;
   TaskQueue queue_;
 };
 

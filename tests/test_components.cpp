@@ -4,6 +4,7 @@
 #include "test_harness.hpp"
 #include "test_idl.hpp"
 #include "test_plugin_bad_load.hpp"
+#include "test_plugin_probe.hpp"
 #include "xpcom/xpcom.hpp"
 
 namespace {
@@ -264,6 +265,51 @@ TEST_CASE(ShutdownDuringModuleLoadDoesNotDeadlock) {
   EXPECT_EQ(xpcom::RegisterClass<HostValue>(cm.Get(), badload::kShutdownMarkerCid, "Marker"),
             xpcom::Result::Ok);
   EXPECT_EQ(cm->LoadModule(XPCOM_TEST_BAD_LOAD_PLUGIN_PATH), xpcom::Result::ErrShutdown);
+}
+
+TEST_CASE(PluginSeesHostGlobalManager) {
+  auto global = xpcom::GetComponentManager();
+  ASSERT_TRUE(global != nullptr);
+  // Load through an isolated manager: the plugin must still get the global one, not this one.
+  auto isolated = xpcom::CreateComponentManager();
+  ASSERT_TRUE(isolated != nullptr);
+  EXPECT_EQ(isolated->LoadModule(XPCOM_TEST_PLUGIN_PATH), xpcom::Result::Ok);
+  {
+    auto probe = xpcom::CreateInstance<testplugin::IGlobalManagerProbe>(
+        isolated.Get(), "@xpcom-test/global-probe;1");
+    ASSERT_TRUE(probe != nullptr);
+    xpcom::ComPtr<xpcom::IComponentManager> seen;
+    EXPECT_EQ(probe->GetGlobalManager(seen.Put()), xpcom::Result::Ok);
+    EXPECT_TRUE(xpcom::SameObject(seen, global));
+    EXPECT_TRUE(probe->GlobalManagerDuringLoad() == global.Get());
+  }
+  EXPECT_EQ(isolated->Shutdown(), xpcom::Result::Ok);
+  EXPECT_TRUE(xpcom::SameObject(xpcom::GetComponentManager(), global));
+  global.Reset();
+  EXPECT_EQ(xpcom::ShutdownGlobalComponentManager(), xpcom::Result::Ok);
+}
+
+TEST_CASE(ReregisteringKeepsContractIdOwnedByAnotherClass) {
+  auto cm = xpcom::CreateComponentManager();
+  ASSERT_TRUE(cm != nullptr);
+  auto add = [&](const xpcom::CID& cid, xpcom::StringView contract_id) {
+    EXPECT_EQ(xpcom::RegisterClass<CounterImpl>(cm.Get(), cid, "Counter", contract_id),
+              xpcom::Result::Ok);
+  };
+  add(kCounterCid, "@test/shared;1");
+  add(kDepCid, "@test/shared;1");  // Takes the contract ID over.
+  add(kCounterCid, "@test/own;1");
+
+  auto by_contract = xpcom::GetService<ICounter>(cm.Get(), "@test/shared;1");
+  auto by_cid = xpcom::GetService<ICounter>(cm.Get(), kDepCid);
+  ASSERT_TRUE(by_contract != nullptr && by_cid != nullptr);
+  EXPECT_TRUE(xpcom::SameObject(by_contract, by_cid));
+
+  // A class re-registered under a new contract ID still gives up its own old one.
+  add(kCounterCid, "@test/renamed;1");
+  auto reg = cm.As<xpcom::IComponentRegistrar>();
+  EXPECT_FALSE(reg->IsContractIdRegistered("@test/own;1"));
+  EXPECT_TRUE(reg->IsContractIdRegistered("@test/renamed;1"));
 }
 
 int main() { return xpcom_test::RunAll("test_components"); }

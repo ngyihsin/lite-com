@@ -169,4 +169,73 @@ TEST_CASE(LastReferenceReleasedOnWorker) {
   EXPECT_TRUE(drained_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
 }
 
+TEST_CASE(ExitedThreadIsNotMistakenForAnother) {
+  auto worker = xpcom::CreateThread("exited-worker");
+  ASSERT_TRUE(worker != nullptr);
+  EXPECT_EQ(worker->Shutdown(), xpcom::Result::Ok);
+
+  xpcom::ComPtr<xpcom::IEventLoop> loop;
+  std::thread([&]() { loop = xpcom::CreateEventLoop(); }).join();
+  ASSERT_TRUE(loop != nullptr);
+
+  // The OS usually gives these threads the ID of one that has just exited.
+  for (int i = 0; i < 20; ++i) {
+    std::thread([&]() {
+      EXPECT_FALSE(worker->IsOnCurrentThread());
+      EXPECT_FALSE(loop->IsOnCurrentThread());
+      bool ran = false;
+      EXPECT_EQ(xpcom::DispatchSync(worker, [&]() { ran = true; }), xpcom::Result::ErrShutdown);
+      EXPECT_FALSE(ran);
+      EXPECT_EQ(worker->Shutdown(), xpcom::Result::Ok);
+    }).join();
+  }
+}
+
+TEST_CASE(ConcurrentShutdownWaitsForWorker) {
+  auto thread = xpcom::CreateThread("busy-worker");
+  ASSERT_TRUE(thread != nullptr);
+
+  std::atomic<bool> task_done{false};
+  EXPECT_EQ(xpcom::Dispatch(thread, [&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    task_done.store(true);
+  }),
+            xpcom::Result::Ok);
+
+  std::atomic<int> returned_early{0};
+  std::vector<std::thread> callers;
+  for (int i = 0; i < 3; ++i) {
+    callers.emplace_back([&]() {
+      const xpcom::Result hr = thread->Shutdown();
+      if (hr != xpcom::Result::Ok || !task_done.load() || thread->IsRunning()) {
+        returned_early.fetch_add(1);
+      }
+    });
+  }
+  for (auto& caller : callers) {
+    caller.join();
+  }
+  EXPECT_EQ(returned_early.load(), 0);
+}
+
+TEST_CASE(HugeDelaysDoNotFireEarly) {
+  auto thread = xpcom::CreateThread("huge-delay-worker");
+  ASSERT_TRUE(thread != nullptr);
+
+  std::atomic<int> fired{0};
+  for (const uint64_t delay_ms : {UINT64_MAX, UINT64_MAX / 2, UINT64_MAX / 1000000}) {
+    EXPECT_EQ(xpcom::DispatchDelayed(thread, delay_ms, [&]() { fired.fetch_add(1); }),
+              xpcom::Result::Ok);
+  }
+
+  // Shorter delays must still fire while the huge ones are pending.
+  auto done = std::make_shared<std::promise<void>>();
+  auto done_future = done->get_future();
+  EXPECT_EQ(xpcom::DispatchDelayed(thread, 20, [done]() { done->set_value(); }),
+            xpcom::Result::Ok);
+  EXPECT_TRUE(done_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  EXPECT_EQ(thread->Shutdown(), xpcom::Result::Ok);
+  EXPECT_EQ(fired.load(), 0);
+}
+
 int main() { return xpcom_test::RunAll("test_thread"); }

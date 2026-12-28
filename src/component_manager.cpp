@@ -1,6 +1,7 @@
 #include "xpcom/component_manager.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -63,6 +64,17 @@ void CloseLibraryHandle(LoadedLibrary& lib) noexcept {
   }
 }
 
+void* FindSymbol(const LoadedLibrary& lib, const char* name) noexcept {
+#if defined(_WIN32)
+  return reinterpret_cast<void*>(::GetProcAddress(lib.handle, name));
+#else
+  return ::dlsym(lib.handle, name);
+#endif
+}
+
+// Global-manager functions modules loaded by this copy of the library should use.
+const HostApi* RootHostApi() noexcept;
+
 class ComponentManagerImpl final
     : public Implements<ComponentManagerImpl, IComponentManager, IComponentRegistrar> {
  public:
@@ -104,8 +116,9 @@ class ComponentManagerImpl final
     if (existing != cid_map_.end()) {
       if (!existing->second.contract_id.empty()) {
         auto cit = contract_map_.find(existing->second.contract_id);
-        if (cit != contract_map_.end()) {
-          reg.erased_contract_owner = cit->second;
+        // The contract ID may since have been taken over by another class; leave it then.
+        if (cit != contract_map_.end() && cit->second == cid) {
+          reg.erased_previous_contract = true;
           contract_map_.erase(cit);
         }
       }
@@ -321,16 +334,14 @@ class ComponentManagerImpl final
     if (lib.handle == nullptr) {
       return Result::ErrModuleLoadFailed;
     }
-    auto get_desc = reinterpret_cast<GetModuleDescriptorFn>(
-        ::GetProcAddress(lib.handle, kModuleEntrySymbol));
 #else
     lib.handle = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (lib.handle == nullptr) {
       return Result::ErrModuleLoadFailed;
     }
-    auto get_desc = reinterpret_cast<GetModuleDescriptorFn>(
-        ::dlsym(lib.handle, kModuleEntrySymbol));
 #endif
+
+    auto get_desc = reinterpret_cast<GetModuleDescriptorFn>(FindSymbol(lib, kModuleEntrySymbol));
 
     if (get_desc == nullptr) {
       CloseLibraryHandle(lib);
@@ -347,6 +358,13 @@ class ComponentManagerImpl final
         desc->struct_size != sizeof(ModuleDescriptor)) {
       CloseLibraryHandle(lib);
       return Result::ErrAbiMismatch;
+    }
+
+    // A module statically linked to xpcom has its own copy of the global manager; point it at
+    // ours before any of its code runs. Modules built before this symbol existed lack it.
+    if (auto set_host_api =
+            reinterpret_cast<SetHostApiFn>(FindSymbol(lib, kModuleSetHostApiSymbol))) {
+      set_host_api(RootHostApi());
     }
 
     // On failure this has already undone every registration, so nothing refers to the library.
@@ -423,8 +441,8 @@ class ComponentManagerImpl final
     std::string contract_id;
     std::optional<FactoryEntry> previous;
     ComPtr<ISupports> previous_service;
-    std::optional<CID> erased_contract_owner;    // Owner of `previous->contract_id`.
-    std::optional<CID> replaced_contract_owner;  // Owner of `contract_id`.
+    bool erased_previous_contract = false;       // `previous->contract_id` mapped to `cid`.
+    std::optional<CID> replaced_contract_owner;  // Former owner of `contract_id`.
   };
 
   // Records the registrations made by the current thread while it loads a module, and undoes
@@ -528,8 +546,8 @@ class ComponentManagerImpl final
       cid_map_.erase(it);
       return;
     }
-    if (reg.erased_contract_owner) {
-      contract_map_.emplace(reg.previous->contract_id, *reg.erased_contract_owner);
+    if (reg.erased_previous_contract) {
+      contract_map_.emplace(reg.previous->contract_id, reg.cid);
     }
     it->second = std::move(*reg.previous);
     if (reg.previous_service) {
@@ -556,24 +574,10 @@ ComPtr<IComponentManager>& GlobalManagerSlot() {
   return slot;
 }
 
-}  // namespace
+// Host functions installed into this copy of the library, or null if it is the host's own.
+std::atomic<const HostApi*> g_host_api{nullptr};
 
-Result CreateComponentManager(IComponentManager** out) noexcept {
-  XPCOM_ENSURE_ARG_POINTER(out);
-  *out = nullptr;
-  try {
-    ComPtr<IComponentManager> mgr = MakeComAs<IComponentManager, ComponentManagerImpl>();
-    *out = mgr.Detach();
-    return Result::Ok;
-  } catch (const std::bad_alloc&) {
-    return Result::ErrOutOfMemory;
-  } catch (...) {
-    return Result::ErrFailure;
-  }
-}
-
-Result GetGlobalComponentManager(IComponentManager** out) noexcept {
-  XPCOM_ENSURE_ARG_POINTER(out);
+Result XPCOM_CALL GetLocalGlobalManager(IComponentManager** out) noexcept {
   *out = nullptr;
   try {
     std::lock_guard<std::mutex> lock(GlobalManagerMutex());
@@ -591,7 +595,7 @@ Result GetGlobalComponentManager(IComponentManager** out) noexcept {
   }
 }
 
-Result ShutdownGlobalComponentManager() noexcept {
+Result XPCOM_CALL ShutdownLocalGlobalManager() noexcept {
   ComPtr<IComponentManager> mgr;
   {
     std::lock_guard<std::mutex> lock(GlobalManagerMutex());
@@ -601,6 +605,50 @@ Result ShutdownGlobalComponentManager() noexcept {
     return mgr->Shutdown();
   }
   return Result::Ok;
+}
+
+constexpr HostApi kLocalHostApi = {&GetLocalGlobalManager, &ShutdownLocalGlobalManager};
+
+// Always the outermost host's functions, so chains of modules cannot form a cycle.
+const HostApi* RootHostApi() noexcept {
+  const HostApi* host = g_host_api.load(std::memory_order_acquire);
+  return host != nullptr ? host : &kLocalHostApi;
+}
+
+}  // namespace
+
+namespace detail {
+
+void InstallHostApi(const HostApi* host) noexcept {
+  // When the module shares the host's copy of the library there is nothing to redirect.
+  if (host != &kLocalHostApi) {
+    g_host_api.store(host, std::memory_order_release);
+  }
+}
+
+}  // namespace detail
+
+Result CreateComponentManager(IComponentManager** out) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(out);
+  *out = nullptr;
+  try {
+    ComPtr<IComponentManager> mgr = MakeComAs<IComponentManager, ComponentManagerImpl>();
+    *out = mgr.Detach();
+    return Result::Ok;
+  } catch (const std::bad_alloc&) {
+    return Result::ErrOutOfMemory;
+  } catch (...) {
+    return Result::ErrFailure;
+  }
+}
+
+Result GetGlobalComponentManager(IComponentManager** out) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(out);
+  return RootHostApi()->get_global_manager(out);
+}
+
+Result ShutdownGlobalComponentManager() noexcept {
+  return RootHostApi()->shutdown_global_manager();
 }
 
 }  // namespace xpcom
