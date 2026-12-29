@@ -21,6 +21,9 @@ xpcom::Result XPCOM_CALL OnLoad(xpcom::IComponentRegistrar* registrar) {
                                        factory.Get()));
   // Cache a service from this module, which must not survive the failed load either.
   auto manager = xpcom::QueryInterface<xpcom::IComponentManager>(registrar);
+  if (registrar->IsCidRegistered(badload::kHostCallbackCid)) {
+    (void)xpcom::CreateInstance<xpcom::ISupports>(manager.Get(), badload::kHostCallbackCid);
+  }
   auto service = xpcom::GetService<badload::IValue>(manager.Get(), badload::kTableCid);
   return service != nullptr ? xpcom::Result::ErrAborted : xpcom::Result::ErrUnexpected;
 }

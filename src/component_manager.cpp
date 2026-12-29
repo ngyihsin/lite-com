@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <iterator>
 #include <mutex>
 #include <optional>
@@ -532,8 +533,13 @@ class ComponentManagerImpl final
     if (!reg.contract_id.empty()) {
       auto cit = contract_map_.find(reg.contract_id);
       if (cit != contract_map_.end() && cit->second == reg.cid) {
-        if (reg.replaced_contract_owner) {
-          cit->second = *reg.replaced_contract_owner;
+        // Give the contract ID back only if its former owner still claims it: that class may
+        // have been unregistered or moved to another contract ID during the load.
+        const auto owner = reg.replaced_contract_owner
+                               ? cid_map_.find(*reg.replaced_contract_owner)
+                               : cid_map_.end();
+        if (owner != cid_map_.end() && owner->second.contract_id == reg.contract_id) {
+          cit->second = owner->first;
         } else {
           contract_map_.erase(cit);
         }
@@ -578,6 +584,7 @@ ComPtr<IComponentManager>& GlobalManagerSlot() {
 std::atomic<const HostApi*> g_host_api{nullptr};
 
 Result XPCOM_CALL GetLocalGlobalManager(IComponentManager** out) noexcept {
+  XPCOM_ENSURE_ARG_POINTER(out);
   *out = nullptr;
   try {
     std::lock_guard<std::mutex> lock(GlobalManagerMutex());
@@ -607,7 +614,9 @@ Result XPCOM_CALL ShutdownLocalGlobalManager() noexcept {
   return Result::Ok;
 }
 
-constexpr HostApi kLocalHostApi = {&GetLocalGlobalManager, &ShutdownLocalGlobalManager};
+constexpr HostApi kLocalHostApi = {static_cast<uint32_t>(sizeof(HostApi)),
+                                   &GetLocalGlobalManager,
+                                   &ShutdownLocalGlobalManager};
 
 // Always the outermost host's functions, so chains of modules cannot form a cycle.
 const HostApi* RootHostApi() noexcept {
@@ -620,6 +629,13 @@ const HostApi* RootHostApi() noexcept {
 namespace detail {
 
 void InstallHostApi(const HostApi* host) noexcept {
+  // Size of the original struct. Hosts may be older or newer than this module, so check the
+  // host's `struct_size` again before using any field appended later.
+  constexpr size_t kMinSize = offsetof(HostApi, shutdown_global_manager) +
+                              sizeof(HostApi::shutdown_global_manager);
+  if (host == nullptr || host->struct_size < kMinSize) {
+    return;
+  }
   // When the module shares the host's copy of the library there is nothing to redirect.
   if (host != &kLocalHostApi) {
     g_host_api.store(host, std::memory_order_release);

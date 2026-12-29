@@ -47,6 +47,8 @@ BUILTIN_TYPES = {
     "IThread": "::xpcom::IThread",
     "IEventLoop": "::xpcom::IEventLoop",
     "IFactory": "::xpcom::IFactory",
+    "IComponentManager": "::xpcom::IComponentManager",
+    "IComponentRegistrar": "::xpcom::IComponentRegistrar",
     "IWeakReference": "::xpcom::IWeakReference",
     "ISupportsWeakReference": "::xpcom::ISupportsWeakReference",
 }

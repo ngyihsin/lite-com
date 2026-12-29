@@ -83,7 +83,8 @@ namespace detail {
 template <typename Callable>
 class LambdaRunnable final : public Implements<LambdaRunnable<Callable>, IRunnable> {
  public:
-  explicit LambdaRunnable(Callable fn) : fn_(std::move(fn)) {}
+  template <typename F>
+  explicit LambdaRunnable(F&& fn) : fn_(std::forward<F>(fn)) {}
 
   XPCOM_METHOD_IMPL(Result) Run() override {
     try {

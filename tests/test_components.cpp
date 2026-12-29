@@ -1,5 +1,6 @@
 #include <atomic>
 #include <string>
+#include <thread>
 
 #include "test_harness.hpp"
 #include "test_idl.hpp"
@@ -257,6 +258,40 @@ TEST_CASE(FailedModuleLoadRestoresReplacedClasses) {
   EXPECT_FALSE(reg->IsContractIdRegistered("@badload/table;1"));
 
   EXPECT_EQ(cm->Shutdown(), xpcom::Result::Ok);
+}
+
+TEST_CASE(FailedModuleLoadDoesNotRestoreStaleContractId) {
+  // The plugin takes "@badload/hook;1" from this class, which then changes during the load.
+  for (const bool unregister : {true, false}) {
+    auto cm = xpcom::CreateComponentManager();
+    ASSERT_TRUE(cm != nullptr);
+    auto reg = cm.As<xpcom::IComponentRegistrar>();
+    ASSERT_TRUE(reg != nullptr);
+    EXPECT_EQ(xpcom::RegisterClass<HostValue>(cm.Get(), kCounterCid, "HostValue",
+                                              "@badload/hook;1"),
+              xpcom::Result::Ok);
+
+    auto callback = xpcom::MakeFactory([&](const xpcom::IID&, void**) {
+      // On another thread, so that this change is not part of the load being rolled back.
+      std::thread([&]() {
+        if (unregister) {
+          EXPECT_EQ(reg->UnregisterFactory(kCounterCid, nullptr), xpcom::Result::Ok);
+        } else {
+          EXPECT_EQ(xpcom::RegisterClass<HostValue>(cm.Get(), kCounterCid, "HostValue",
+                                                    "@host/moved;1"),
+                    xpcom::Result::Ok);
+        }
+      }).join();
+      return xpcom::Result::ErrFailure;
+    });
+    EXPECT_EQ(reg->RegisterFactory(badload::kHostCallbackCid, "Callback", {}, callback.Get()),
+              xpcom::Result::Ok);
+
+    EXPECT_EQ(cm->LoadModule(XPCOM_TEST_BAD_LOAD_PLUGIN_PATH), xpcom::Result::ErrAborted);
+    EXPECT_FALSE(reg->IsContractIdRegistered("@badload/hook;1"));
+    EXPECT_EQ(reg->IsContractIdRegistered("@host/moved;1"), !unregister);
+    EXPECT_EQ(cm->Shutdown(), xpcom::Result::Ok);
+  }
 }
 
 TEST_CASE(ShutdownDuringModuleLoadDoesNotDeadlock) {

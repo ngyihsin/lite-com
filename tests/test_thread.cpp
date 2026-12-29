@@ -133,6 +133,17 @@ struct DispatchOnDestroy {
   }
 };
 
+std::atomic<bool> g_detached_worker_exited{false};
+
+struct SetOnThreadExit {
+  std::atomic<bool>* flag = nullptr;
+  ~SetOnThreadExit() {
+    if (flag != nullptr) {
+      flag->store(true);
+    }
+  }
+};
+
 }  // namespace
 
 TEST_CASE(DroppedDelayedTaskMayDispatch) {
@@ -162,11 +173,20 @@ TEST_CASE(LastReferenceReleasedOnWorker) {
       gate.wait();
     }),
               xpcom::Result::Ok);
-    // Work queued behind it must still run after the thread object is gone.
-    EXPECT_EQ(xpcom::Dispatch(raw, [drained]() { drained->set_value(); }), xpcom::Result::Ok);
+    // Work queued behind it must still run after the thread object is gone. It also arms
+    // a flag set at thread exit, so that the detached worker cannot outlive this test.
+    EXPECT_EQ(xpcom::Dispatch(raw, [drained]() {
+      static thread_local SetOnThreadExit on_exit;
+      on_exit.flag = &g_detached_worker_exited;
+      drained->set_value();
+    }), xpcom::Result::Ok);
   }
   released.set_value();
   EXPECT_TRUE(drained_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+  for (int i = 0; i < 2000 && !g_detached_worker_exited.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(g_detached_worker_exited.load());
 }
 
 TEST_CASE(ExitedThreadIsNotMistakenForAnother) {
@@ -243,6 +263,14 @@ namespace {
 std::atomic<int> g_function_calls{0};
 void CountCall() { g_function_calls.fetch_add(1); }
 
+struct CopyOnlyCallable {
+  std::atomic<int>* calls;
+  explicit CopyOnlyCallable(std::atomic<int>* c) : calls(c) {}
+  CopyOnlyCallable(const CopyOnlyCallable&) = default;
+  CopyOnlyCallable(CopyOnlyCallable&&) = delete;
+  void operator()() { calls->fetch_add(100); }
+};
+
 }  // namespace
 
 TEST_CASE(DispatchAcceptsNamedCallables) {
@@ -258,13 +286,16 @@ TEST_CASE(DispatchAcceptsNamedCallables) {
   EXPECT_EQ(xpcom::Dispatch(thread, CountCall), xpcom::Result::Ok);
   EXPECT_EQ(xpcom::DispatchDelayed(thread, 0, named), xpcom::Result::Ok);
 
+  const CopyOnlyCallable copy_only(&calls);
+  EXPECT_EQ(xpcom::Dispatch(thread, copy_only), xpcom::Result::Ok);
+
   // Move-only callables must keep working.
   auto owned = std::make_unique<int>(10);
   auto move_only = [&calls, owned = std::move(owned)]() { calls.fetch_add(*owned); };
   EXPECT_EQ(xpcom::Dispatch(thread, std::move(move_only)), xpcom::Result::Ok);
 
   EXPECT_EQ(xpcom::DispatchSync(thread, named), xpcom::Result::Ok);
-  EXPECT_EQ(calls.load(), 15);
+  EXPECT_EQ(calls.load(), 115);
   EXPECT_EQ(g_function_calls.load(), 1);
   EXPECT_EQ(thread->Shutdown(), xpcom::Result::Ok);
 }

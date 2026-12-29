@@ -4,6 +4,7 @@ module testidl;
 [uuid("10000000-2000-4000-8000-000000000004")]
 interface IFactoryHolder : ISupports {
   attribute IFactory* Factory;
-  Result Install(in xpcom::IComponentRegistrar* registrar);
-  Result GetManager(out xpcom::IComponentManager* manager);
+  Result Install(in IComponentRegistrar* registrar);
+  Result GetManager(out IComponentManager* manager);
+  Result GetQualified(out xpcom::IComponentManager* manager);
 };

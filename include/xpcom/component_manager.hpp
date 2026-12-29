@@ -51,9 +51,12 @@ using GetModuleDescriptorFn = const ModuleDescriptor*(XPCOM_CALL*)();
 // Global-manager functions of the host, handed to each module as it is loaded so that a module
 // with its own statically linked copy of xpcom still uses the host's global manager.
 struct HostApi {
+  uint32_t struct_size;  // Append new fields at the end only.
   Result(XPCOM_CALL* get_global_manager)(IComponentManager** out);
   Result(XPCOM_CALL* shutdown_global_manager)();
 };
+
+static_assert(std::is_standard_layout_v<HostApi>, "HostApi must be standard-layout");
 
 // Optional module export (added by XPCOM_END_MODULE) through which the host passes its HostApi.
 inline constexpr const char* kModuleSetHostApiSymbol = "xpcom_set_host_api";
