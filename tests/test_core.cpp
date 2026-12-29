@@ -2,6 +2,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "test_harness.hpp"
 #include "xpcom/xpcom.hpp"
@@ -160,6 +161,29 @@ TEST_CASE(ComPtrMoveAdoptDetach) {
     EXPECT_EQ(moved->AlphaValue(), 10);
   }
   EXPECT_EQ(destroyed.load(), 1);
+}
+
+// Constant evaluation rejects out-of-bounds reads, so these fail to compile if Parse overruns.
+static_assert(xpcom::Uuid::Parse("").IsNull());
+static_assert(xpcom::Uuid::Parse("{").IsNull());
+static_assert(xpcom::Uuid::Parse("abc").IsNull());
+static_assert(xpcom::Uuid::Parse("12345678-1234-1234-1234").IsNull());
+static_assert(xpcom::Uuid::Parse("{12345678-1234-1234-1234-123456789abc").IsNull());
+static_assert(!xpcom::Uuid::Parse("{12345678-1234-1234-1234-123456789abc}").IsNull());
+
+TEST_CASE(UuidParseRejectsEveryTruncation) {
+  const std::string full = "12345678-1234-1234-1234-123456789abc";
+  EXPECT_FALSE(xpcom::Uuid::Parse(full.c_str()).IsNull());
+  for (size_t n = 0; n < full.size(); ++n) {
+    // Exactly sized heap buffer, so AddressSanitizer catches any overrun.
+    const std::vector<char> text = [&]() {
+      std::vector<char> v(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(n));
+      v.push_back('\0');
+      v.shrink_to_fit();
+      return v;
+    }();
+    EXPECT_TRUE(xpcom::Uuid::Parse(text.data()).IsNull());
+  }
 }
 
 int main() { return xpcom_test::RunAll("test_core"); }

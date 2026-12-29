@@ -47,8 +47,23 @@ BUILTIN_TYPES = {
     "IThread": "::xpcom::IThread",
     "IEventLoop": "::xpcom::IEventLoop",
     "IFactory": "::xpcom::IFactory",
+    "IComponentManager": "::xpcom::IComponentManager",
+    "IComponentRegistrar": "::xpcom::IComponentRegistrar",
     "IWeakReference": "::xpcom::IWeakReference",
     "ISupportsWeakReference": "::xpcom::ISupportsWeakReference",
+}
+
+# Headers declaring xpcom types that the always-included headers do not provide.
+TYPE_HEADERS = {
+    "IRunnable": "xpcom/thread.hpp",
+    "IEventTarget": "xpcom/thread.hpp",
+    "IThread": "xpcom/thread.hpp",
+    "IEventLoop": "xpcom/thread.hpp",
+    "IFactory": "xpcom/factory.hpp",
+    "IComponentManager": "xpcom/factory.hpp",
+    "IComponentRegistrar": "xpcom/factory.hpp",
+    "IWeakReference": "xpcom/weak_ref.hpp",
+    "ISupportsWeakReference": "xpcom/weak_ref.hpp",
 }
 
 PASS_BY_CONST_REF = {"Uuid", "IID", "CID"}
@@ -361,6 +376,37 @@ def map_cpp_type(type_name: str, ptr_depth: int = 0) -> str:
     return base + ("*" * ptr_depth)
 
 
+def import_to_include(path: str) -> str:
+    """Maps an imported .xpidl to its generated header; other imports are included as is.
+
+    xpcom_generate_idl() writes every header directly into one include directory, named after
+    the IDL file up to its first dot, so the directory part of the import is dropped.
+    """
+    if not path.endswith(".xpidl"):
+        return path
+    return re.split(r"[/\\]", path)[-1].split(".")[0] + ".hpp"
+
+
+def required_type_headers(idl: IdlFile) -> List[str]:
+    """Returns the extra xpcom headers needed by the types that `idl` refers to."""
+    names = set()
+    for iface in idl.interfaces:
+        names.add(iface.base_name)
+        names.update(c.type_name for c in iface.consts)
+        names.update(a.type_name for a in iface.attributes)
+        for m in iface.methods:
+            names.add(m.return_type)
+            names.update(p.type_name for p in m.params)
+
+    headers = set()
+    for name in names:
+        if name in BUILTIN_TYPES:
+            headers.add(TYPE_HEADERS.get(name))
+        elif name.startswith("xpcom::"):
+            headers.add(TYPE_HEADERS.get(name[len("xpcom::"):]))
+    return sorted(h for h in headers if h is not None)
+
+
 def format_param(p: Param) -> str:
     cpp_t = map_cpp_type(p.type_name, p.pointer_depth)
     if p.direction == "in":
@@ -408,8 +454,11 @@ def generate_header(idl: IdlFile, source_name: str) -> str:
     lines.append('#include "xpcom/supports.hpp"')
     lines.append('#include "xpcom/uuid.hpp"')
 
+    for header in required_type_headers(idl):
+        lines.append(f'#include "{header}"')
+
     for imp in idl.imports:
-        lines.append(f'#include "{imp}"')
+        lines.append(f'#include "{import_to_include(imp)}"')
 
     lines.append("")
     if idl.module_name:

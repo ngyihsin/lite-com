@@ -68,6 +68,8 @@ interface IGreeter : ISupports {
 };
 ```
 
+To use interfaces from another file, add `import "other.xpidl";`. It becomes an include of the generated `other.hpp`, so pass both files to `xpcom_generate_idl()`.
+
 ```cmake
 xpcom_generate_idl(
   TARGET my_idl
@@ -125,4 +127,5 @@ target_link_libraries(your_target PRIVATE xpcom::xpcom)
 - Interface methods must never throw C++ exceptions across module boundaries (return `xpcom::Result`).
 - Pass borrowed strings/bytes using `xpcom::StringView` / `xpcom::ByteSlice` rather than `std::string` / `std::vector`.
 - Return dynamically allocated data via `xpcom::IBuffer**` (`xpcom::CreateStringBuffer` / `xpcom::CreateBuffer`) so memory is freed by the module that allocated it.
+- Inside a plugin, `GetComponentManager()` returns the host's global manager, whether xpcom is linked statically or shared. It is available from the load hook onwards, not in static initializers.
 - Release all `ComPtr` / `WeakPtr` handles to plugin objects before calling `ComponentManager::Shutdown()`.

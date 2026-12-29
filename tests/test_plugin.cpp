@@ -2,6 +2,7 @@
 #include <string>
 
 #include "test_idl.hpp"
+#include "test_plugin_probe.hpp"
 #include "xpcom/xpcom.hpp"
 
 namespace {
@@ -60,10 +61,31 @@ class PluginEchoImpl final
   std::atomic<uint32_t> count_{0};
 };
 
+const void* g_global_manager_during_load = nullptr;
+
+class GlobalManagerProbe final
+    : public xpcom::Implements<GlobalManagerProbe, testplugin::IGlobalManagerProbe> {
+ public:
+  XPCOM_METHOD_IMPL(xpcom::Result) GetGlobalManager(xpcom::IComponentManager** out) override {
+    return xpcom::GetGlobalComponentManager(out);
+  }
+  XPCOM_METHOD_IMPL(const void*) GlobalManagerDuringLoad() override {
+    return g_global_manager_during_load;
+  }
+};
+
+xpcom::Result XPCOM_CALL OnLoad(xpcom::IComponentRegistrar*) {
+  g_global_manager_during_load = xpcom::GetComponentManager().Get();
+  return xpcom::Result::Ok;
+}
+
 }  // namespace
 
 XPCOM_BEGIN_MODULE("xpcom.test.plugin")
   XPCOM_MODULE_CLASS("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
                      PluginEchoImpl,
                      "@xpcom-test/echo;1")
-XPCOM_END_MODULE()
+  XPCOM_MODULE_CLASS("aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff",
+                     GlobalManagerProbe,
+                     "@xpcom-test/global-probe;1")
+XPCOM_END_MODULE_WITH_HOOKS(&OnLoad, nullptr)

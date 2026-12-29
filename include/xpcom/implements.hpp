@@ -78,7 +78,7 @@ class WeakControlBlock final : public IWeakReference {
     *out = nullptr;
 
     uint32_t count = strong_count_.load(std::memory_order_acquire);
-    while (count != 0) {
+    while (IsAlive(count)) {
       if (strong_count_.compare_exchange_weak(
               count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
         const Result hr = target_->QueryInterface(iid, out);
@@ -90,7 +90,7 @@ class WeakControlBlock final : public IWeakReference {
   }
 
   XPCOM_METHOD_IMPL(bool) IsExpired() const override {
-    return strong_count_.load(std::memory_order_acquire) == 0;
+    return !IsAlive(strong_count_.load(std::memory_order_acquire));
   }
 
   uint32_t AddStrongRef() noexcept {
@@ -101,11 +101,20 @@ class WeakControlBlock final : public IWeakReference {
     return strong_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
   }
 
-  void InvalidateForDirectDestroy() noexcept {
-    strong_count_.store(0, std::memory_order_release);
+  // Called once the strong count has dropped to 0, right before the target is deleted.
+  // Balanced AddRef/Release pairs made by the target's destructor then count from a biased
+  // value, so they cannot reach 0 again and weak references keep reporting "expired".
+  void BeginDestroy() noexcept {
+    strong_count_.store(kDestroyingBit, std::memory_order_release);
   }
 
  private:
+  static constexpr uint32_t kDestroyingBit = 0x80000000u;
+
+  static constexpr bool IsAlive(uint32_t count) noexcept {
+    return count != 0 && (count & kDestroyingBit) == 0;
+  }
+
   ~WeakControlBlock() = default;
 
   ISupports* target_;
@@ -161,6 +170,9 @@ class Implements : public Ifaces... {
   XPCOM_METHOD_IMPL(uint32_t) Release() override {
     const uint32_t prev = ref_count_.fetch_sub(1, std::memory_order_acq_rel);
     if (prev == 1) {
+      // Stabilize the count so a balanced AddRef/Release in the destructor (e.g. a temporary
+      // ComPtr to `this`) cannot drop it to 0 again and delete the object twice.
+      ref_count_.store(1, std::memory_order_relaxed);
       delete static_cast<Derived*>(this);
       return 0;
     }
@@ -222,10 +234,9 @@ class ImplementsWeak : public Ifaces..., public ISupportsWeakReference {
   XPCOM_METHOD_IMPL(uint32_t) Release() override {
     const uint32_t remaining = control_block_->ReleaseStrongRef();
     if (remaining == 0) {
-      detail::WeakControlBlock* cb = control_block_;
-      control_block_ = nullptr;
+      // The control block must stay usable while the destructor runs; ~ImplementsWeak drops it.
+      control_block_->BeginDestroy();
       delete static_cast<Derived*>(this);
-      cb->Release();
       return 0;
     }
     return remaining;
@@ -242,11 +253,9 @@ class ImplementsWeak : public Ifaces..., public ISupportsWeakReference {
   ImplementsWeak() : control_block_(new detail::WeakControlBlock(AsCanonicalSupports())) {}
 
   virtual ~ImplementsWeak() {
-    if (control_block_ != nullptr) {
-      control_block_->InvalidateForDirectDestroy();
-      control_block_->Release();
-      control_block_ = nullptr;
-    }
+    // Also covers destruction without Release(), e.g. when a derived constructor throws.
+    control_block_->BeginDestroy();
+    control_block_->Release();
   }
 
  private:

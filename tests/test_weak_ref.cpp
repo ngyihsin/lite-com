@@ -38,7 +38,52 @@ class NonWeakTracked final : public xpcom::Implements<NonWeakTracked, ITracked> 
   XPCOM_METHOD_IMPL(int32_t) Id() const override { return 99; }
 };
 
+// Hands out temporary references to itself, and a weak one, while being destroyed.
+struct DestructorLog {
+  int destroyed = 0;
+  bool weak_was_expired = false;
+  bool weak_did_not_lock = false;
+};
+
+template <template <typename, typename...> class Base>
+class SelfReferencingOnDestroy final
+    : public Base<SelfReferencingOnDestroy<Base>, ITracked> {
+ public:
+  explicit SelfReferencingOnDestroy(DestructorLog* log) : log_(log) {}
+
+  ~SelfReferencingOnDestroy() override {
+    if (++log_->destroyed > 1) {
+      return;  // Deleted twice; stop here so the test can report it.
+    }
+    { xpcom::ComPtr<ITracked> self(this); }
+    auto weak = xpcom::MakeWeak<ITracked>(static_cast<ITracked*>(this));
+    log_->weak_was_expired = weak.Expired();
+    xpcom::ComPtr<ITracked> self(this);
+    log_->weak_did_not_lock = weak.Lock() == nullptr;
+  }
+
+  XPCOM_METHOD_IMPL(int32_t) Id() const override { return 0; }
+
+ private:
+  DestructorLog* log_;
+};
+
 }  // namespace
+
+TEST_CASE(DestructorMayReferenceSelf) {
+  DestructorLog log;
+  { auto obj = xpcom::MakeCom<SelfReferencingOnDestroy<xpcom::Implements>>(&log); }
+  EXPECT_EQ(log.destroyed, 1);
+}
+
+TEST_CASE(WeakDestructorMayReferenceSelf) {
+  DestructorLog log;
+  { auto obj = xpcom::MakeCom<SelfReferencingOnDestroy<xpcom::ImplementsWeak>>(&log); }
+  EXPECT_EQ(log.destroyed, 1);
+  // The object must not be resurrectable once destruction has begun.
+  EXPECT_TRUE(log.weak_was_expired);
+  EXPECT_TRUE(log.weak_did_not_lock);
+}
 
 TEST_CASE(WeakPtrBasicLifecycle) {
   std::atomic<int> destroyed{0};

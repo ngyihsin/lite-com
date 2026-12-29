@@ -60,6 +60,13 @@ struct Uuid {
       return val;
     };
 
+    // Reject short input first so nothing below reads past the terminator.
+    for (size_t i = 0; i < 36; ++i) {
+      if (str[offset + i] == '\0') {
+        return Uuid{};
+      }
+    }
+
     // Check hyphen positions (8, 13, 18, 23 relative to offset)
     if (str[offset + 8] != '-' || str[offset + 13] != '-' ||
         str[offset + 18] != '-' || str[offset + 23] != '-') {

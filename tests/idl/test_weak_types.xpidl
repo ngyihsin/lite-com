@@ -1,0 +1,7 @@
+// Uses the weak reference types.
+module testidl;
+
+[uuid("10000000-2000-4000-8000-000000000005")]
+interface IWeakHolder : ISupportsWeakReference {
+  Result Observe(in IWeakReference* target);
+};

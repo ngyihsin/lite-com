@@ -4,6 +4,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <queue>
@@ -16,6 +18,18 @@ namespace xpcom {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// Longest supported delay. Keeps deadlines representable by Clock, and by the system clock
+// that some standard libraries convert to when waiting.
+constexpr std::chrono::milliseconds kMaxDelay = std::chrono::hours(24 * 365 * 100);
+
+// Process-unique, never reused ID of the calling thread (never 0). Unlike std::thread::id, it
+// cannot match a thread that has already exited.
+uint64_t CurrentThreadToken() noexcept {
+  static std::atomic<uint64_t> next{1};
+  thread_local const uint64_t token = next.fetch_add(1, std::memory_order_relaxed);
+  return token;
+}
 
 class TaskQueue {
  public:
@@ -37,7 +51,11 @@ class TaskQueue {
     if (delay_ms == 0) {
       return Push(task);
     }
-    const Clock::time_point due = Clock::now() + std::chrono::milliseconds(delay_ms);
+    const std::chrono::milliseconds delay =
+        delay_ms < static_cast<uint64_t>(kMaxDelay.count())
+            ? std::chrono::milliseconds(static_cast<int64_t>(delay_ms))
+            : kMaxDelay;
+    const Clock::time_point due = Clock::now() + delay;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) {
@@ -52,6 +70,9 @@ class TaskQueue {
   // Pops the next ready task. Returns true if a task was popped, false if stopped/drained
   // (or empty when may_wait == false).
   bool PopNext(bool may_wait, ComPtr<IRunnable>& out) {
+    // Declared before the lock so dropped tasks are destroyed after it is released: their
+    // destructors may run arbitrary code, including dispatching to this queue.
+    DelayedQueue dropped;
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
       PromoteDueDelayedLocked();
@@ -62,9 +83,7 @@ class TaskQueue {
       }
       if (stopped_) {
         // Drop any non-due future delayed tasks on shutdown so we never hang.
-        while (!delayed_.empty()) {
-          delayed_.pop();
-        }
+        dropped.swap(delayed_);
         return false;
       }
       if (!may_wait) {
@@ -106,6 +125,9 @@ class TaskQueue {
     }
   };
 
+  using DelayedQueue =
+      std::priority_queue<DelayedEntry, std::vector<DelayedEntry>, std::greater<DelayedEntry>>;
+
   void PromoteDueDelayedLocked() {
     if (delayed_.empty()) {
       return;
@@ -121,8 +143,7 @@ class TaskQueue {
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<ComPtr<IRunnable>> immediate_;
-  std::priority_queue<DelayedEntry, std::vector<DelayedEntry>, std::greater<DelayedEntry>>
-      delayed_;
+  DelayedQueue delayed_;
   uint64_t next_seq_ = 0;
   bool stopped_ = false;
 };
@@ -130,78 +151,79 @@ class TaskQueue {
 class WorkerThreadImpl final : public Implements<WorkerThreadImpl, IThread> {
  public:
   explicit WorkerThreadImpl(std::string name)
-      : name_(std::move(name)), running_(true), id_ready_(false) {
-    worker_ = std::thread([this]() { ThreadMain(); });
-    worker_id_ = worker_.get_id();
-    id_ready_.store(true, std::memory_order_release);
+      : name_(std::move(name)), state_(std::make_shared<State>()) {
+    worker_ = std::thread([state = state_]() { ThreadMain(*state); });
   }
 
   ~WorkerThreadImpl() override {
+    if (IsOnCurrentThread() && worker_.joinable()) {
+      // The last reference was dropped by a task on the worker itself, which cannot join
+      // itself. Let it drain the queue and exit on its own; it keeps `state_` alive.
+      state_->queue.Stop();
+      worker_.detach();
+      return;
+    }
     (void)Shutdown();
   }
 
   XPCOM_METHOD_IMPL(Result) Dispatch(IRunnable* task) override {
-    return queue_.Push(task);
+    return state_->queue.Push(task);
   }
 
   XPCOM_METHOD_IMPL(Result) DispatchDelayed(IRunnable* task, uint64_t delay_ms) override {
-    return queue_.PushDelayed(task, delay_ms);
+    return state_->queue.PushDelayed(task, delay_ms);
   }
 
   XPCOM_METHOD_IMPL(bool) IsOnCurrentThread() const override {
-    return std::this_thread::get_id() == worker_id_;
+    return state_->worker_token.load(std::memory_order_acquire) == CurrentThreadToken();
   }
 
   XPCOM_METHOD_IMPL(Result) Shutdown() override {
     if (IsOnCurrentThread()) {
       return Result::ErrInvalidArg;
     }
-    std::thread to_join;
-    {
-      std::lock_guard<std::mutex> lock(join_mutex_);
-      queue_.Stop();
-      if (worker_.joinable()) {
-        to_join = std::move(worker_);
-      }
+    state_->queue.Stop();
+    // Join under the lock so concurrent callers also return only once the worker has exited.
+    std::lock_guard<std::mutex> lock(join_mutex_);
+    if (worker_.joinable()) {
+      worker_.join();
     }
-    if (to_join.joinable()) {
-      to_join.join();
-    }
-    running_.store(false, std::memory_order_release);
     return Result::Ok;
   }
 
   XPCOM_METHOD_IMPL(bool) IsRunning() const override {
-    return running_.load(std::memory_order_acquire);
+    return state_->running.load(std::memory_order_acquire);
   }
 
  private:
-  void ThreadMain() {
-    while (!id_ready_.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
+  // Shared with the worker so it can outlive the COM object (see the destructor).
+  struct State {
+    TaskQueue queue;
+    std::atomic<uint64_t> worker_token{0};  // 0 until the worker starts.
+    std::atomic<bool> running{true};
+  };
+
+  static void ThreadMain(State& state) {
+    state.worker_token.store(CurrentThreadToken(), std::memory_order_release);
     ComPtr<IRunnable> task;
-    while (queue_.PopNext(true, task)) {
+    while (state.queue.PopNext(true, task)) {
       if (task) {
         (void)task->Run();
         task.Reset();
       }
     }
-    running_.store(false, std::memory_order_release);
+    state.running.store(false, std::memory_order_release);
   }
 
   std::string name_;
-  TaskQueue queue_;
+  std::shared_ptr<State> state_;
   std::mutex join_mutex_;
   std::thread worker_;
-  std::thread::id worker_id_;
-  std::atomic<bool> running_;
-  std::atomic<bool> id_ready_;
 };
 
 class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
  public:
-  EventLoopImpl() : owner_thread_id_(std::this_thread::get_id()) {}
+  EventLoopImpl() : owner_token_(CurrentThreadToken()) {}
 
   XPCOM_METHOD_IMPL(Result) Dispatch(IRunnable* task) override {
     return queue_.Push(task);
@@ -212,7 +234,7 @@ class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
   }
 
   XPCOM_METHOD_IMPL(bool) IsOnCurrentThread() const override {
-    return std::this_thread::get_id() == owner_thread_id_;
+    return CurrentThreadToken() == owner_token_;
   }
 
   XPCOM_METHOD_IMPL(Result) ProcessNextEvent(bool may_wait, bool* processed) override {
@@ -248,7 +270,7 @@ class EventLoopImpl final : public Implements<EventLoopImpl, IEventLoop> {
   }
 
  private:
-  std::thread::id owner_thread_id_;
+  const uint64_t owner_token_;
   TaskQueue queue_;
 };
 

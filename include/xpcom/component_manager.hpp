@@ -48,11 +48,32 @@ static_assert(std::is_standard_layout_v<ModuleDescriptor>,
 inline constexpr const char* kModuleEntrySymbol = "xpcom_get_module_descriptor";
 using GetModuleDescriptorFn = const ModuleDescriptor*(XPCOM_CALL*)();
 
+// Global-manager functions of the host, handed to each module as it is loaded so that a module
+// with its own statically linked copy of xpcom still uses the host's global manager.
+struct HostApi {
+  uint32_t struct_size;  // Append new fields at the end only.
+  Result(XPCOM_CALL* get_global_manager)(IComponentManager** out);
+  Result(XPCOM_CALL* shutdown_global_manager)();
+};
+
+static_assert(std::is_standard_layout_v<HostApi>, "HostApi must be standard-layout");
+
+// Optional module export (added by XPCOM_END_MODULE) through which the host passes its HostApi.
+inline constexpr const char* kModuleSetHostApiSymbol = "xpcom_set_host_api";
+using SetHostApiFn = void(XPCOM_CALL*)(const HostApi* host);
+
+namespace detail {
+// Redirects this copy of the library to `host`, which must stay valid while it is loaded.
+XPCOM_API void InstallHostApi(const HostApi* host) noexcept;
+}  // namespace detail
+
 // Creates a new isolated ComponentManager instance (implements both IComponentManager
 // and IComponentRegistrar). Useful for unit tests or sandboxed hosts.
 XPCOM_API Result CreateComponentManager(IComponentManager** out) noexcept;
 
 // Returns the process-wide default ComponentManager singleton (AddRef'd).
+// In a plugin this is the host's singleton from the load hook onwards, but not yet in the
+// plugin's static initializers.
 XPCOM_API Result GetGlobalComponentManager(IComponentManager** out) noexcept;
 
 // Shuts down and releases the process-wide default ComponentManager singleton.
@@ -233,6 +254,10 @@ Result XPCOM_CALL ModuleCreateTrampoline(const IID& iid, void** out) noexcept {
   XPCOM_PLUGIN_EXPORT const ::xpcom::ModuleDescriptor* XPCOM_CALL               \
   xpcom_get_module_descriptor() {                                               \
     return &kXpcomModuleDescriptor_;                                            \
+  }                                                                             \
+  XPCOM_PLUGIN_EXPORT void XPCOM_CALL                                           \
+  xpcom_set_host_api(const ::xpcom::HostApi* host) {                            \
+    ::xpcom::detail::InstallHostApi(host);                                      \
   }
 
 #define XPCOM_END_MODULE() XPCOM_END_MODULE_WITH_HOOKS(nullptr, nullptr)
